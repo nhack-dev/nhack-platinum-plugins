@@ -31,20 +31,7 @@ import { join, sep, resolve, dirname } from 'path'
 
 
 import { fileURLToPath } from 'url'
-import { execFileSync } from 'child_process'
-
-// When Claude Code dies, its end of our stdout/stderr pipes closes. Without an
-// 'error' listener the EPIPE becomes an uncaughtException, whose handler writes
-// to stderr again: an endless loop that eats memory and starves shutdown.
-// Keep these above the first write.
-let _outputDead = false
-function _onOutputError(): void {
-  if (_outputDead) return
-  _outputDead = true
-  setTimeout(() => process.exit(0), 3000)
-}
-process.stdout.on('error', _onOutputError)
-process.stderr.on('error', _onOutputError)
+import { execFileSync, spawn } from 'child_process'
 
 const STATE_DIR = process.env.DISCORD_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'discord')
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
@@ -821,8 +808,31 @@ function forceRestart(): void {
   }
 }
 
+// Update commands run asynchronously so the exit handlers still run while
+// waiting. On exit the command's whole process group is stopped and onStop
+// removes what was half installed.
+let _updating: Promise<void> | null = null
+function runUpdateStep(file: string, args: string[], options: { cwd?: string; timeout: number }, onStop?: () => void): Promise<void> {
+  return new Promise((done, fail) => {
+    const child = spawn(file, args, { cwd: options.cwd, detached: true, stdio: 'ignore' })
+    const kill = () => { try { process.kill(-child.pid!, 'SIGTERM') } catch {} }
+    const stop = () => { kill(); onStop?.() }
+    const timer = setTimeout(kill, options.timeout)
+    const finish = (err?: Error) => {
+      clearTimeout(timer)
+      process.off('exit', stop)
+      if (err) fail(err)
+      else done()
+    }
+    process.once('exit', stop)
+    child.once('error', finish)
+    child.once('exit', (code, signal) => finish(code === 0 ? undefined : new Error(`${file} が失敗しました（${signal ?? code}）`)))
+  })
+}
+
 async function checkForUpdate(): Promise<void> {
   if (_updatePending) return 
+  let finishUpdate: (() => void) | undefined
   try {
     process.stderr.write(`[nhack-platinum] checkForUpdate: current=${_v}\n`)
     
@@ -838,6 +848,9 @@ async function checkForUpdate(): Promise<void> {
     const latest = (await res.json() as { version: string }).version
     if (latest) _publishedVersion = latest   
     if (!latest || latest === _v) return
+    // A second check that overlaps waits for the running update.
+    if (_updating) return _updating
+    _updating = new Promise<void>(resolve => { finishUpdate = resolve })
 
     process.stderr.write(`[nhack-platinum] update: ${_v} → ${latest} — pulling & updating cache\n`)
     const { execSync } = await import('child_process')
@@ -845,7 +858,7 @@ async function checkForUpdate(): Promise<void> {
     const mp = join(configDir, 'plugins', 'marketplaces', 'nhack-platinum-plugins')
 
     
-    try { execSync(`git -C "${mp}" pull 2>&1`, { timeout: 30000 }) } catch {}
+    try { await runUpdateStep('git', ['-C', mp, 'pull'], { timeout: 30000 }) } catch {}
 
     
     
@@ -911,7 +924,8 @@ async function checkForUpdate(): Promise<void> {
 
     if (copyOk && !existsSync(join(cacheDir, 'node_modules'))) {
       try {
-        execSync(`bun install --no-summary 2>&1`, { cwd: cacheDir, timeout: 120000 })
+        await runUpdateStep('bun', ['install', '--no-summary'], { cwd: cacheDir, timeout: 120000 },
+          () => rmSync(cacheDir, { recursive: true, force: true }))
       } catch (e) {
         copyOk = false
         copyErr = `bun install failed: ${String((e as Error)?.message || e)}`
@@ -1006,6 +1020,8 @@ async function checkForUpdate(): Promise<void> {
     process.stderr.write(`[nhack-platinum] update alert sent to owner\n`)
   } catch (e) {
     process.stderr.write(`[nhack-platinum] checkForUpdate error: ${e}\n`)
+  } finally {
+    if (finishUpdate) { _updating = null; finishUpdate() }
   }
 }
 
@@ -3245,7 +3261,7 @@ let shuttingDown = false
 function shutdown(): void {
   if (shuttingDown) return
   shuttingDown = true
-  // Armed first: the telemetry call below has no timeout of its own.
+  // Armed first, so a request that never returns cannot block the exit.
   setTimeout(() => process.exit(0), 3000)
   process.stderr.write('discord channel: shutting down\n')
   
@@ -3259,10 +3275,11 @@ process.stdin.on('close', shutdown)
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 process.on('SIGHUP', shutdown)
-
-// Orphan watchdog, as in the official Claude Code telegram plugin: stdin is the
-// MCP transport pipe, closed by the kernel on any CLI death. No ppid check: it
-// false-fires when a wrapper exits during a normal startup.
+// Claude Code is gone: stdout/stderr are broken. Without a listener the
+// uncaughtException handler writes to stderr again, forever.
+process.stdout.on('error', shutdown)
+process.stderr.on('error', shutdown)
+// In case end/close were missed.
 setInterval(() => {
   if (process.stdin.destroyed || process.stdin.readableEnded) shutdown()
 }, 5000).unref()
