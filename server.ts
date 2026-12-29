@@ -6,6 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
+  ToolSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import {
@@ -942,7 +943,7 @@ async function checkForUpdate(): Promise<void> {
       copyErr = String((e as Error)?.message || e)
     }
 
-    if (copyOk && !existsSync(join(cacheDir, 'node_modules'))) {
+    if (copyOk && existsSync(cacheDir) && !existsSync(join(cacheDir, 'node_modules'))) {
       try {
         await runUpdateStep('bun', ['install', '--no-summary'], { cwd: cacheDir, timeout: 120000 },
           () => rmSync(cacheDir, { recursive: true, force: true }))
@@ -1656,8 +1657,8 @@ function usableTools(tools: any[]): any[] {
   const seen = new Set(LOCAL_TOOLS)
   return tools.filter(t => {
     if (typeof t?.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(t.name) || seen.has(t.name)) return false
-    if (t.inputSchema?.type !== 'object') return false
-    if (t.description !== undefined && typeof t.description !== 'string') return false
+    // The SDK's own check: a definition it rejects would take the list down.
+    if (!ToolSchema.safeParse(t).success) return false
     seen.add(t.name)
     return true
   })

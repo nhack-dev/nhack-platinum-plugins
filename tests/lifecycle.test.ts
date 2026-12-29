@@ -146,7 +146,7 @@ describe('the server does not outlive Claude Code', () => {
   }, 30000)
 
   // The update itself has to keep working, or no later fix can be delivered.
-  for (const leftover of ['none', 'half installed']) test.concurrent(`an update is installed and registered (leftover: ${leftover})`, async () => {
+  for (const leftover of ['none', 'half installed', 'already complete']) test.concurrent(`an update is installed and registered (leftover: ${leftover})`, async () => {
     const home = mkdtempSync(join(tmpdir(), 'nhack-update-'))
     const plugins = join(home, '.claude', 'plugins')
     const mp = join(plugins, 'marketplaces', 'nhack-platinum-plugins')
@@ -156,6 +156,13 @@ describe('the server does not outlive Claude Code', () => {
     writeFileSync(join(mp, 'server.ts'), 'new')
     writeFileSync(join(mp, 'package.json'), '{}')
     if (leftover !== 'none') mkdirSync(join(final, 'node_modules'), { recursive: true })
+    if (leftover === 'already complete') {
+      // Another session put it in place but never registered it.
+      writeFileSync(join(final, 'server.ts'), 'new')
+      writeFileSync(join(final, '.nhack-installed'), '')
+      mkdirSync(join(final, '.claude-plugin'))
+      writeFileSync(join(final, '.claude-plugin', 'plugin.json'), JSON.stringify({ version: '999.0.0' }))
+    }
     const key = 'nhack-platinum@nhack-platinum-plugins'
     writeFileSync(join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { [key]: [{ version: 'old', installPath: 'old' }] } }))
     const bin = join(home, 'bin')
