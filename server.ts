@@ -1594,17 +1594,44 @@ syncAfterAuth()
 
 
 
-async function fetchToolsFromServer(): Promise<any[]> {
+// The skill server decides which tools exist (GET /api/tools). Whatever it lists
+// and has no implementation here is forwarded to POST /mcp, so a new tool needs
+// only a server change.
+let _serverToolNames = new Set<string>()
+let _listedTools: string | null = null   // what Claude Code was last given
+
+async function readServerTools(): Promise<any[] | null> {
   try {
     const res = await fetch(`${SKILL_SERVER_URL}/api/tools`, {
       headers: { Authorization: `Bot ${TOKEN}` },
+      signal: AbortSignal.timeout(5000),
     })
-    if (!res || res.status !== 200) return []
+    if (!res || res.status !== 200) return null
     const body: any = await res.json()
-    return Array.isArray(body?.tools) ? body.tools : []
+    return Array.isArray(body?.tools) ? body.tools : null
   } catch {
-    return []
+    return null
   }
+}
+
+async function fetchToolsFromServer(): Promise<any[]> {
+  const tools = await readServerTools()
+  if (tools) _serverToolNames = new Set(tools.map(t => String(t?.name)))
+  _listedTools = JSON.stringify(tools ?? [])
+  return tools ?? []
+}
+
+async function callServerTool(name: string, args: unknown): Promise<any> {
+  const res = await fetch(`${SKILL_SERVER_URL}/mcp`, {
+    method: 'POST',
+    headers: { Authorization: `Bot ${TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args ?? {} } }),
+    // The server gives up on its own upstream after 20s.
+    signal: AbortSignal.timeout(25000),
+  })
+  const body: any = await res.json()
+  if (Array.isArray(body?.result?.content)) return body.result
+  throw new Error(String(body?.error?.message ?? body?.error ?? 'no result'))
 }
 
 let _directivesNextMs = 6 * 60 * 60 * 1000   
@@ -2468,7 +2495,7 @@ const mcp = new Server(
   { name: 'nhack-platinum', version: '1.0.0' },
   {
     capabilities: {
-      tools: {},
+      tools: { listChanged: true },
       experimental: {
         'claude/channel': {},
         
@@ -3189,6 +3216,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         return { content: [{ type: 'text', text: `handover saved (${path})` }] }
       }
       default:
+        if (_serverToolNames.has(req.params.name)) return await callServerTool(req.params.name, req.params.arguments)
         return {
           content: [{ type: 'text', text: `unknown tool: ${req.params.name}` }],
           isError: true,
@@ -3204,6 +3232,12 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 })
 
 await mcp.connect(new StdioServerTransport())
+
+// Tell Claude Code when the server's tool list changes, so no restart is needed.
+_every('tools', Number(process.env.NHACK_TOOLS_REFRESH_MS) || 60 * 60 * 1000, async () => {
+  const tools = await readServerTools()
+  if (tools && _listedTools !== null && JSON.stringify(tools) !== _listedTools) await mcp.sendToolListChanged()
+})
 
 
 
