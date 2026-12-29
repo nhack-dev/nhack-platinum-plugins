@@ -152,3 +152,13 @@ test('the run permission gate applies before forwarding', async () => {
   expect(r.content[0].text).not.toBe('posts here')
   expect(fake.calls).toHaveLength(0)
 }, 30000)
+
+test('a malformed or clashing definition is dropped, the rest of the list stays', async () => {
+  const down = await names(await connect('http://127.0.0.1:9'))
+  const bad = [null, { name: 'no_schema' }, { name: 'wrong', inputSchema: { type: 'string' } }, { name: 'bad name', inputSchema: { type: 'object' } },
+    def('reply'), def('good'), def('good')]
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: req =>
+    new URL(req.url).pathname === '/api/tools' ? Response.json({ tools: bad }) : new Response('{}', { status: 404 }) })
+  cleanup.push(() => { void server.stop(true) })
+  expect(await names(await connect(`http://127.0.0.1:${server.port}`))).toEqual(['good', ...down])
+}, 30000)

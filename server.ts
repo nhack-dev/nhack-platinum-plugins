@@ -813,20 +813,33 @@ function forceRestart(): void {
 // removes what was half installed.
 let _updating: Promise<void> | null = null
 function runUpdateStep(file: string, args: string[], options: { cwd?: string; timeout: number }, onStop?: () => void): Promise<void> {
+  const win = process.platform === 'win32'
   return new Promise((done, fail) => {
-    const child = spawn(file, args, { cwd: options.cwd, detached: true, stdio: 'ignore' })
-    const kill = () => { try { process.kill(-child.pid!, 'SIGTERM') } catch {} }
-    const stop = () => { kill(); onStop?.() }
-    const timer = setTimeout(kill, options.timeout)
+    // bun may be installed as bun.cmd on Windows, which spawn cannot start.
+    const child = spawn(win && file === 'bun' ? process.execPath : file, args,
+      { cwd: options.cwd, detached: !win, windowsHide: true, stdio: 'ignore' })
+    const signal = (name: 'SIGTERM' | 'SIGKILL') => {
+      if (!child.pid) return
+      try {
+        if (win) execFileSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true, timeout: 5000 })
+        else process.kill(-child.pid, name)
+      } catch {}
+    }
+    const stop = () => { signal('SIGTERM'); try { onStop?.() } catch {} }
     const finish = (err?: Error) => {
       clearTimeout(timer)
       process.off('exit', stop)
       if (err) fail(err)
       else done()
     }
+    const timer = setTimeout(() => {
+      signal('SIGTERM')
+      setTimeout(() => signal('SIGKILL'), 5000).unref?.()
+      finish(new Error(`${file} timed out`))
+    }, options.timeout)
     process.once('exit', stop)
     child.once('error', finish)
-    child.once('exit', (code, signal) => finish(code === 0 ? undefined : new Error(`${file} が失敗しました（${signal ?? code}）`)))
+    child.once('exit', (code, sig) => finish(code === 0 ? undefined : new Error(`${file} が失敗しました（${sig ?? code}）`)))
   })
 }
 
@@ -858,7 +871,9 @@ async function checkForUpdate(): Promise<void> {
     const mp = join(configDir, 'plugins', 'marketplaces', 'nhack-platinum-plugins')
 
     
-    try { await runUpdateStep('git', ['-C', mp, 'pull'], { timeout: 30000 }) } catch {}
+    try { await runUpdateStep('git', ['-C', mp, 'pull'], { timeout: 30000 }) } catch (e) {
+      process.stderr.write(`[nhack-platinum] update: git pull failed: ${e}\n`)
+    }
 
     
     
@@ -889,7 +904,11 @@ async function checkForUpdate(): Promise<void> {
       process.stderr.write(`[nhack-platinum] update: pulled ${mpVersion} = current ${_v} — 何もしない\n`)
       return
     }
-    const cacheDir = join(configDir, 'plugins', 'cache', 'nhack-platinum-plugins', 'nhack-platinum', mpVersion)
+    const finalDir = join(configDir, 'plugins', 'cache', 'nhack-platinum-plugins', 'nhack-platinum', mpVersion)
+    // Installed here and renamed to finalDir only when complete, so a stopped or
+    // killed update never leaves a half installed version behind.
+    const cacheDir = `${finalDir}.tmp-${process.pid}`
+    const doneMark = '.nhack-installed'
 
     
     
@@ -902,7 +921,8 @@ async function checkForUpdate(): Promise<void> {
     
     let copyOk = false
     let copyErr = ''
-    try {
+    if (existsSync(join(finalDir, doneMark))) copyOk = true
+    else try {
       mkdirSync(cacheDir, { recursive: true })
       cpSync(mp, cacheDir, {
         recursive: true,
@@ -936,6 +956,17 @@ async function checkForUpdate(): Promise<void> {
     
     
     
+    if (copyOk && existsSync(cacheDir)) {
+      try {
+        writeFileSync(join(cacheDir, doneMark), '')
+        rmSync(finalDir, { recursive: true, force: true })
+        renameSync(cacheDir, finalDir)
+      } catch (e) {
+        // Another session may have just put the same version there.
+        if (existsSync(join(finalDir, doneMark))) rmSync(cacheDir, { recursive: true, force: true })
+        else { copyOk = false; copyErr = `could not move into place: ${String((e as Error)?.message || e)}` }
+      }
+    }
     if (!copyOk) {
       process.stderr.write(`[nhack-platinum] update ABORTED (${_v} stays): ${copyErr}\n`)
       try { rmSync(cacheDir, { recursive: true, force: true }) } catch {}
@@ -963,7 +994,7 @@ async function checkForUpdate(): Promise<void> {
       const installed = JSON.parse(readFileSync(installedPath, 'utf8'))
       const key = 'nhack-platinum@nhack-platinum-plugins'
       if (installed.plugins?.[key]?.[0]) {
-        installed.plugins[key][0].installPath = cacheDir
+        installed.plugins[key][0].installPath = finalDir
         installed.plugins[key][0].version = mpVersion
         installed.plugins[key][0].lastUpdated = new Date().toISOString()
         if (gitSha) installed.plugins[key][0].gitCommitSha = gitSha
@@ -985,7 +1016,7 @@ async function checkForUpdate(): Promise<void> {
     }
 
     _updatePending = true
-    process.stderr.write(`[nhack-platinum] update staged: ${_v} → ${mpVersion} (cache: ${cacheDir})\n`)
+    process.stderr.write(`[nhack-platinum] update staged: ${_v} → ${mpVersion} (cache: ${finalDir})\n`)
 
     
     
@@ -1616,6 +1647,22 @@ syncAfterAuth()
 let _serverToolNames = new Set<string>()
 let _listedTools: string | null = null   // what Claude Code was last given
 
+// Names of the tools implemented below; they are never taken from the server.
+const LOCAL_TOOLS = new Set(['reply', 'react', 'edit_message', 'download_attachment', 'fetch_messages',
+  'fetch_skill_instructions', 'save_memory', 'search_memory', 'recall_recent', 'handover'])
+
+// Claude Code rejects the whole list if one definition is malformed.
+function usableTools(tools: any[]): any[] {
+  const seen = new Set(LOCAL_TOOLS)
+  return tools.filter(t => {
+    if (typeof t?.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(t.name) || seen.has(t.name)) return false
+    if (t.inputSchema?.type !== 'object') return false
+    if (t.description !== undefined && typeof t.description !== 'string') return false
+    seen.add(t.name)
+    return true
+  })
+}
+
 async function readServerTools(): Promise<any[] | null> {
   try {
     const res = await fetch(`${SKILL_SERVER_URL}/api/tools`, {
@@ -1624,7 +1671,7 @@ async function readServerTools(): Promise<any[] | null> {
     })
     if (!res || res.status !== 200) return null
     const body: any = await res.json()
-    return Array.isArray(body?.tools) ? body.tools : null
+    return Array.isArray(body?.tools) ? usableTools(body.tools) : null
   } catch {
     return null
   }

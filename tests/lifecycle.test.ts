@@ -1,8 +1,8 @@
 // The server must not outlive Claude Code.
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 // The real server with the network and discord.js faked. Nothing leaves the machine.
 function fakeNetworkServer(network: 'normal' | 'slow' | 'hang', published = '0.0.0') {
@@ -135,10 +135,44 @@ describe('the server does not outlive Claude Code', () => {
       while ((isAlive(child.pid) || isAlive(stepPid)) && Date.now() - start < 8000) await Bun.sleep(50)
       expect([isAlive(child.pid), isAlive(stepPid)]).toEqual([false, false])
       // A half installed version would be registered without dependencies next time.
-      expect(existsSync(join(home, '.claude', 'plugins', 'cache', 'nhack-platinum-plugins', 'nhack-platinum', '999.0.0'))).toBe(false)
+      const versions = join(home, '.claude', 'plugins', 'cache', 'nhack-platinum-plugins', 'nhack-platinum')
+      expect(existsSync(versions) ? readdirSync(versions) : []).toEqual([])
     } finally {
       child.kill('SIGKILL')
       if (stepPid && isAlive(stepPid)) process.kill(stepPid, 'SIGKILL')
+      await child.exited
+      rmSync(home, { recursive: true, force: true })
+    }
+  }, 30000)
+
+  // The update itself has to keep working, or no later fix can be delivered.
+  for (const leftover of ['none', 'half installed']) test.concurrent(`an update is installed and registered (leftover: ${leftover})`, async () => {
+    const home = mkdtempSync(join(tmpdir(), 'nhack-update-'))
+    const plugins = join(home, '.claude', 'plugins')
+    const mp = join(plugins, 'marketplaces', 'nhack-platinum-plugins')
+    const final = join(plugins, 'cache', 'nhack-platinum-plugins', 'nhack-platinum', '999.0.0')
+    mkdirSync(join(mp, '.claude-plugin'), { recursive: true })
+    writeFileSync(join(mp, '.claude-plugin', 'plugin.json'), JSON.stringify({ version: '999.0.0' }))
+    writeFileSync(join(mp, 'server.ts'), 'new')
+    writeFileSync(join(mp, 'package.json'), '{}')
+    if (leftover !== 'none') mkdirSync(join(final, 'node_modules'), { recursive: true })
+    const key = 'nhack-platinum@nhack-platinum-plugins'
+    writeFileSync(join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { [key]: [{ version: 'old', installPath: 'old' }] } }))
+    const bin = join(home, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'git'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    const child = Bun.spawn([process.execPath, '--no-env-file', '-e', fakeNetworkServer('normal', '999.0.0')], {
+      cwd: home, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore',
+      env: { HOME: home, PATH: `${bin}:${dirname(process.execPath)}:${process.env.PATH}`, DISCORD_BOT_TOKEN: 'fixture', BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
+    })
+    try {
+      const registered = () => JSON.parse(readFileSync(join(plugins, 'installed_plugins.json'), 'utf8')).plugins[key][0]
+      for (let waited = 0; registered().version === 'old' && waited < 20000; waited += 100) await Bun.sleep(100)
+      expect(registered().installPath).toBe(final)
+      expect(readFileSync(join(final, 'server.ts'), 'utf8')).toBe('new')
+      expect(readdirSync(join(final, '..'))).toEqual(['999.0.0'])
+    } finally {
+      child.kill('SIGKILL')
       await child.exited
       rmSync(home, { recursive: true, force: true })
     }
