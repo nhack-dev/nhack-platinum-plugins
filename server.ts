@@ -33,6 +33,19 @@ import { join, sep, resolve, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { execFileSync } from 'child_process'
 
+// When Claude Code dies, its end of our stdout/stderr pipes closes. Without an
+// 'error' listener the EPIPE becomes an uncaughtException, whose handler writes
+// to stderr again: an endless loop that eats memory and starves shutdown.
+// Keep these above the first write.
+let _outputDead = false
+function _onOutputError(): void {
+  if (_outputDead) return
+  _outputDead = true
+  setTimeout(() => process.exit(0), 3000)
+}
+process.stdout.on('error', _onOutputError)
+process.stderr.on('error', _onOutputError)
+
 const STATE_DIR = process.env.DISCORD_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'discord')
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
 const APPROVED_DIR = join(STATE_DIR, 'approved')
@@ -3198,6 +3211,8 @@ let shuttingDown = false
 function shutdown(): void {
   if (shuttingDown) return
   shuttingDown = true
+  // Armed first: the telemetry call below has no timeout of its own.
+  setTimeout(() => process.exit(0), 3000)
   process.stderr.write('discord channel: shutting down\n')
   
   _gc('shutdown').finally(() => {
@@ -3209,6 +3224,14 @@ process.stdin.on('end', shutdown)
 process.stdin.on('close', shutdown)
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
+process.on('SIGHUP', shutdown)
+
+// Orphan watchdog, as in the official Claude Code telegram plugin: stdin is the
+// MCP transport pipe, closed by the kernel on any CLI death. No ppid check: it
+// false-fires when a wrapper exits during a normal startup.
+setInterval(() => {
+  if (process.stdin.destroyed || process.stdin.readableEnded) shutdown()
+}, 5000).unref()
 
 client.on('error', err => {
   process.stderr.write(`discord channel: client error: ${err}\n`)
